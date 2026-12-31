@@ -21,6 +21,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -407,6 +408,119 @@ async def health(_: Request) -> Response:
     return JSONResponse({"ok": True, "workspace": ROOT, "network": ALLOW_NETWORK})
 
 
+# ---------------------------------------------------------------- one-time HTTP file uploads
+
+UPLOAD_TTL = 300
+UPLOAD_MAX_MB_LIMIT = 2048
+UPLOAD_ROOT = os.path.realpath(HOME)
+UPLOAD_DENIED = [
+    os.path.realpath(os.path.join(UPLOAD_ROOT, ".ssh")),
+    os.path.realpath(os.path.join(UPLOAD_ROOT, ".config")),
+    os.path.realpath(os.path.join(UPLOAD_ROOT, "agy-at-home", "server")),
+]
+_uploads: dict[str, dict] = {}
+_uploads_lock = threading.Lock()
+
+
+def _prune_uploads(now: float) -> None:
+    for k in [k for k, v in _uploads.items() if v["expires_at"] <= now]:
+        _uploads.pop(k, None)
+
+
+def _validate_upload_path(path: str) -> str:
+    raw = (path or "").strip()
+    if not raw:
+        raise ValueError("path is required")
+    if ".." in Path(raw).parts:
+        raise ValueError(f"'{path}' must not contain path traversal ('..')")
+    full = resolve(raw, write=True)
+    if not _under(full, [UPLOAD_ROOT]) or full == UPLOAD_ROOT:
+        raise ValueError(f"'{path}' must resolve to a file inside {UPLOAD_ROOT}")
+    if _under(full, UPLOAD_DENIED):
+        raise ValueError(f"'{path}' is in a protected directory and cannot be overwritten via upload")
+    if os.path.isdir(full):
+        raise ValueError(f"'{path}' is a directory")
+    return full
+
+
+@mcp.custom_route("/upload/{token}", methods=["PUT", "POST"])
+async def upload_file(request: Request) -> Response:
+    token = request.path_params.get("token", "")
+    now = time.time()
+    with _uploads_lock:
+        _prune_uploads(now)
+        entry = _uploads.pop(token, None)
+    if not entry or entry["expires_at"] <= now:
+        return JSONResponse({"ok": False, "error": "invalid or expired upload token"}, status_code=404)
+
+    dest = entry["path"]
+    max_bytes = entry["max_bytes"]
+
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > max_bytes:
+                return JSONResponse(
+                    {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
+                    status_code=413,
+                )
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "invalid content-length header"}, status_code=400)
+
+    parent = os.path.dirname(dest)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        parent_real = os.path.realpath(parent)
+        dest_real = os.path.join(parent_real, os.path.basename(dest))
+        if (not _under(dest_real, [UPLOAD_ROOT]) or dest_real == UPLOAD_ROOT
+                or _under(dest_real, UPLOAD_DENIED) or not allowed(dest_real, write=True)):
+            return JSONResponse({"ok": False, "error": "destination path is no longer allowed"}, status_code=403)
+        if os.path.isdir(dest_real):
+            return JSONResponse({"ok": False, "error": "destination path is a directory"}, status_code=400)
+        if os.path.islink(dest_real):
+            return JSONResponse({"ok": False, "error": "destination path is a symlink"}, status_code=403)
+    except OSError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    tmp_path = None
+    total = 0
+    too_large = False
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=parent_real)
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    too_large = True
+                    break
+                f.write(chunk)
+            if not too_large:
+                f.flush()
+                os.fsync(f.fileno())
+        if too_large:
+            activity(tool="upload_http", phase="end", ok=False, path=dest_real, error="too_large")
+            return JSONResponse(
+                {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
+                status_code=413,
+            )
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest_real)
+        tmp_path = None
+    except OSError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    activity(tool="upload_http", phase="end", ok=True, path=dest_real, bytes=total)
+    return JSONResponse({"ok": True, "path": dest_real, "bytes": total}, status_code=200)
+
+
 # ---------------------------------------------------------------- path confinement
 
 
@@ -581,6 +695,35 @@ def write_file(path: str, content: str) -> str:
     with open(fd, "w", encoding="utf-8") as f:
         f.write(content)
     return f"{'Overwrote' if existed else 'Created'} {shown(full)} ({len(content)} chars)"
+
+
+@mcp.tool(annotations=WRITE)
+@safe
+def create_upload_url(path: str, max_mb: int = 100) -> str:
+    """Create a one-time HTTPS upload URL (valid 5 minutes) for writing a file inside /home/ubuntu.
+    Use this to upload large or binary files (audio, PDFs, images) from a sandbox directly to OCI
+    with: curl -X PUT --data-binary @<local_file> "<upload_url>"."""
+    if isinstance(max_mb, bool) or not isinstance(max_mb, int) or max_mb < 1 or max_mb > UPLOAD_MAX_MB_LIMIT:
+        raise ValueError(f"max_mb must be an integer between 1 and {UPLOAD_MAX_MB_LIMIT}")
+    full = _validate_upload_path(path)
+    max_bytes = max_mb * 1024 * 1024
+    now = time.time()
+    token = secrets.token_urlsafe(32)
+    with _uploads_lock:
+        _prune_uploads(now)
+        _uploads[token] = {
+            "path": full,
+            "expires_at": now + UPLOAD_TTL,
+            "max_bytes": max_bytes,
+        }
+    upload_url = f"{PUBLIC_URL}/upload/{token}"
+    return json.dumps({
+        "upload_url": upload_url,
+        "path": full,
+        "expires_in_seconds": UPLOAD_TTL,
+        "max_bytes": max_bytes,
+        "curl": f'curl -X PUT --data-binary @<local_file> "{upload_url}"',
+    }, indent=2)
 
 
 @mcp.tool(annotations=WRITE)
