@@ -27,7 +27,7 @@ import urllib.parse
 from pathlib import Path
 
 from pydantic import AnyUrl
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from mcp.server.auth.provider import (
@@ -407,6 +407,191 @@ async def health(_: Request) -> Response:
     return JSONResponse({"ok": True, "workspace": ROOT, "network": ALLOW_NETWORK})
 
 
+# ---------------------------------------------------------------- one-time HTTP file uploads
+
+UPLOAD_TTL = 300
+UPLOAD_MAX_MB_LIMIT = 2048
+MAX_UPLOADS = 100
+UPLOAD_ROOT = os.path.realpath(HOME)
+UPLOAD_DENIED = [
+    os.path.realpath(os.path.join(UPLOAD_ROOT, ".ssh")),
+    os.path.realpath(os.path.join(UPLOAD_ROOT, ".config")),
+    os.path.realpath(os.path.join(UPLOAD_ROOT, "agy-at-home", "server")),
+]
+_uploads: dict[str, dict] = {}
+_uploads_lock = threading.Lock()
+
+
+def _prune_uploads(now: float) -> None:
+    for k in [k for k, v in _uploads.items() if v["expires_at"] <= now]:
+        _uploads.pop(k, None)
+
+
+def _upload_dest_allowed(dest_real: str) -> bool:
+    return (_under(dest_real, [UPLOAD_ROOT]) and dest_real != UPLOAD_ROOT
+            and not _under(dest_real, UPLOAD_DENIED) and allowed(dest_real, write=True))
+
+
+def _validate_upload_path(path: str) -> str:
+    raw = (path or "").strip()
+    if not raw:
+        raise ValueError("path is required")
+    if ".." in Path(raw).parts:
+        raise ValueError(f"'{path}' must not contain path traversal ('..')")
+    full = resolve(raw, write=True)
+    if not _under(full, [UPLOAD_ROOT]) or full == UPLOAD_ROOT:
+        raise ValueError(f"'{path}' must resolve to a file inside {UPLOAD_ROOT}")
+    if _under(full, UPLOAD_DENIED):
+        raise ValueError(f"'{path}' is in a protected directory and cannot be overwritten via upload")
+    if os.path.isdir(full):
+        raise ValueError(f"'{path}' is a directory")
+    return full
+
+
+def _open_upload_temp(dest: str) -> tuple[int, str, str, str, int]:
+    """Validate parent (without creating dirs on disallowed targets), pin dir_fd, and open a
+    unique temp file inside it. Returns (dfd, parent_real, base, tmp_name, fd)."""
+    parent, base = os.path.split(dest)
+    parent_real = os.path.realpath(parent)
+    dest_real = os.path.join(parent_real, base)
+    if not _upload_dest_allowed(dest_real):
+        raise PermissionError("destination path is no longer allowed")
+    os.makedirs(parent_real, exist_ok=True)
+    dfd = os.open(parent_real, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        actual_parent = _fd_path(dfd)
+        actual_dest = os.path.join(actual_parent, base)
+        if actual_parent != parent_real or not _upload_dest_allowed(actual_dest):
+            raise PermissionError("destination path changed during upload")
+        mode = 0o644
+        try:
+            st = os.lstat(base, dir_fd=dfd)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError("destination path is a directory")
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError("destination path is a symlink")
+            mode = stat.S_IMODE(st.st_mode)
+        except FileNotFoundError:
+            pass
+        for _ in range(16):
+            tmp_name = f".upload-{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             mode, dir_fd=dfd)
+                os.fchmod(fd, mode)
+                return dfd, actual_parent, base, tmp_name, fd
+            except FileExistsError:
+                continue
+        raise OSError("could not create unique temp file")
+    except Exception:
+        os.close(dfd)
+        raise
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write failed")
+        written += n
+
+
+def _finish_upload_temp(dfd: int, base: str, tmp_name: str, fd: int) -> None:
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_name, base, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def _abort_upload_temp(dfd: int, tmp_name: str, fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        os.unlink(tmp_name, dir_fd=dfd)
+    except OSError:
+        pass
+    os.close(dfd)
+
+
+@mcp.custom_route("/upload/{token}", methods=["PUT", "POST"])
+async def upload_file(request: Request) -> Response:
+    token = request.path_params.get("token", "")
+    now = time.time()
+    with _uploads_lock:
+        _prune_uploads(now)
+        entry = _uploads.pop(token, None)
+    if not entry or entry["expires_at"] <= now:
+        activity(tool="upload_http", phase="end", ok=False, error="invalid_or_expired_token")
+        return JSONResponse({"ok": False, "error": "invalid or expired upload token"}, status_code=404)
+
+    dest = entry["path"]
+    max_bytes = entry["max_bytes"]
+
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        if not (cl.isascii() and cl.isdigit()):
+            activity(tool="upload_http", phase="end", ok=False, path=dest, error="invalid_content_length")
+            return JSONResponse({"ok": False, "error": "invalid content-length header"}, status_code=400)
+        if int(cl) > max_bytes:
+            activity(tool="upload_http", phase="end", ok=False, path=dest, error="too_large")
+            return JSONResponse(
+                {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
+                status_code=413,
+            )
+
+    try:
+        dfd, actual_parent, base, tmp_name, fd = await asyncio.to_thread(_open_upload_temp, dest)
+    except IsADirectoryError as exc:
+        activity(tool="upload_http", phase="end", ok=False, path=dest, error=str(exc))
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except PermissionError as exc:
+        activity(tool="upload_http", phase="end", ok=False, path=dest, error=str(exc))
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+    except OSError as exc:
+        activity(tool="upload_http", phase="end", ok=False, path=dest, error=str(exc))
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    dest_real = os.path.join(actual_parent, base)
+    total = 0
+    done = False
+    open_fd: int | None = fd
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                activity(tool="upload_http", phase="end", ok=False, path=dest_real, error="too_large")
+                return JSONResponse(
+                    {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
+                    status_code=413,
+                )
+            await asyncio.to_thread(_write_all, fd, chunk)
+        open_fd = None
+        await asyncio.to_thread(_finish_upload_temp, dfd, base, tmp_name, fd)
+        done = True
+    except ClientDisconnect:
+        activity(tool="upload_http", phase="end", ok=False, path=dest_real, error="client_disconnect")
+        return JSONResponse({"ok": False, "error": "client disconnected"}, status_code=400)
+    except OSError as exc:
+        activity(tool="upload_http", phase="end", ok=False, path=dest_real, error=str(exc))
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        if done:
+            os.close(dfd)
+        else:
+            await asyncio.to_thread(_abort_upload_temp, dfd, tmp_name, open_fd)
+
+    activity(tool="upload_http", phase="end", ok=True, path=dest_real, bytes=total)
+    return JSONResponse({"ok": True, "path": dest_real, "bytes": total}, status_code=200)
+
+
 # ---------------------------------------------------------------- path confinement
 
 
@@ -581,6 +766,37 @@ def write_file(path: str, content: str) -> str:
     with open(fd, "w", encoding="utf-8") as f:
         f.write(content)
     return f"{'Overwrote' if existed else 'Created'} {shown(full)} ({len(content)} chars)"
+
+
+@mcp.tool(annotations=WRITE)
+@safe
+def create_upload_url(path: str, max_mb: int = 100) -> str:
+    """Create a one-time HTTPS upload URL (valid 5 minutes) for writing a file inside /home/ubuntu.
+    Use this to upload large or binary files (audio, PDFs, images) from a sandbox directly to OCI
+    with: curl -X PUT --data-binary @<local_file> "<upload_url>"."""
+    if isinstance(max_mb, bool) or not isinstance(max_mb, int) or max_mb < 1 or max_mb > UPLOAD_MAX_MB_LIMIT:
+        raise ValueError(f"max_mb must be an integer between 1 and {UPLOAD_MAX_MB_LIMIT}")
+    full = _validate_upload_path(path)
+    max_bytes = max_mb * 1024 * 1024
+    now = time.time()
+    token = secrets.token_urlsafe(32)
+    with _uploads_lock:
+        _prune_uploads(now)
+        while len(_uploads) >= MAX_UPLOADS:
+            _uploads.pop(next(iter(_uploads)))
+        _uploads[token] = {
+            "path": full,
+            "expires_at": now + UPLOAD_TTL,
+            "max_bytes": max_bytes,
+        }
+    upload_url = f"{PUBLIC_URL}/upload/{token}"
+    return json.dumps({
+        "upload_url": upload_url,
+        "path": shown(full),
+        "expires_in_seconds": UPLOAD_TTL,
+        "max_bytes": max_bytes,
+        "curl": f'curl -X PUT --data-binary @<local_file> "{upload_url}"',
+    }, indent=2)
 
 
 @mcp.tool(annotations=WRITE)
