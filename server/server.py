@@ -11,6 +11,7 @@ Otherwise (sandboxed folder mode):
 from __future__ import annotations
 
 import asyncio
+import errno
 import functools
 import html
 import json
@@ -196,10 +197,17 @@ class Provider:
         self.pending: dict[str, tuple[str, AuthorizationParams, float]] = {}
         self.failures: dict[str, int] = {}
         if path.exists():
-            data = json.loads(path.read_text())
-            self.clients = {k: OAuthClientInformationFull.model_validate(v) for k, v in data["clients"].items()}
-            self.access = {k: AccessToken.model_validate(v) for k, v in data["access"].items()}
-            self.refresh = {k: RefreshToken.model_validate(v) for k, v in data["refresh"].items()}
+            try:
+                raw = path.read_text().strip()
+                data = json.loads(raw) if raw else {}
+                if not isinstance(data, dict):
+                    raise ValueError("oauth state must be a JSON object")
+                self.clients = {k: OAuthClientInformationFull.model_validate(v) for k, v in data.get("clients", {}).items()}
+                self.access = {k: AccessToken.model_validate(v) for k, v in data.get("access", {}).items()}
+                self.refresh = {k: RefreshToken.model_validate(v) for k, v in data.get("refresh", {}).items()}
+            except Exception as exc:
+                print(f"[oauth] ignoring unreadable {path}: {exc}", flush=True)
+                self.clients, self.access, self.refresh = {}, {}, {}
 
     def _save(self) -> None:
         now = time.time()
@@ -358,7 +366,7 @@ async def login(request: Request) -> Response:
     if request.method == "GET":
         req = request.query_params.get("req", "")
         if req not in provider.pending:
-            return HTMLResponse("Authorization request expired. Start again from your chat app.", 400)
+            return HTMLResponse("Authorization request expired. Start again from your chat app.", 400, headers=PAGE_HEADERS)
         return login_page(req)
 
     form = await request.form()
@@ -366,22 +374,22 @@ async def login(request: Request) -> Response:
     entry = provider.pending.get(req)
     if not entry or entry[2] < time.time():
         provider.pending.pop(req, None)
-        return HTMLResponse("Authorization request expired. Start again from your chat app.", 400)
+        return HTMLResponse("Authorization request expired. Start again from your chat app.", 400, headers=PAGE_HEADERS)
     client_id, params, _ = entry
     now = time.time()
     FAILED_AT[:] = [t for t in FAILED_AT if t > now - FAIL_WINDOW]
     if len(FAILED_AT) >= FAIL_LIMIT:
         wait = int((FAILED_AT[0] + FAIL_WINDOW - now) / 60) + 1
-        return HTMLResponse(f"Too many failed attempts. Login is locked for about {wait} more minutes.", 429)
+        return HTMLResponse(f"Too many failed attempts. Login is locked for about {wait} more minutes.", 429, headers=PAGE_HEADERS)
     if not secrets.compare_digest(str(form.get("passphrase", "")), PASSPHRASE):
         FAILED_AT.append(now)
         provider.failures[req] = provider.failures.get(req, 0) + 1
         if provider.failures[req] >= 5:
             provider.pending.pop(req, None)
-            return HTMLResponse("Too many attempts. Start again from your chat app.", 403)
+            return HTMLResponse("Too many attempts. Start again from your chat app.", 403, headers=PAGE_HEADERS)
         await asyncio.sleep(1)
         if req not in provider.pending:  # pruned while we slept
-            return HTMLResponse("Authorization request expired. Start again from your chat app.", 400)
+            return HTMLResponse("Authorization request expired. Start again from your chat app.", 400, headers=PAGE_HEADERS)
         return login_page(req, '<p class=err>Wrong passphrase.</p>', 401)
 
     provider.pending.pop(req, None)
@@ -412,14 +420,80 @@ async def health(_: Request) -> Response:
 UPLOAD_TTL = 300
 UPLOAD_MAX_MB_LIMIT = 2048
 MAX_UPLOADS = 100
-UPLOAD_ROOT = os.path.realpath(HOME)
+MAX_ACTIVE_UPLOADS = 4
+UPLOAD_DISK_HEADROOM = 64 * 1024 * 1024
+UPLOAD_TMP_RE = re.compile(r"^\.upload-[0-9a-f]{16}\.tmp$")
+# In full mode keep uploads confined to HOME (not /); in sandbox mode confine to ROOT (WORKSPACE).
+UPLOAD_ROOT = os.path.realpath(HOME if FULL else ROOT)
 UPLOAD_DENIED = [
-    os.path.realpath(os.path.join(UPLOAD_ROOT, ".ssh")),
-    os.path.realpath(os.path.join(UPLOAD_ROOT, ".config")),
-    os.path.realpath(os.path.join(UPLOAD_ROOT, "agy-at-home", "server")),
+    os.path.realpath(os.path.join(HOME, ".ssh")),
+    os.path.realpath(os.path.join(HOME, ".config")),
+    os.path.realpath(str(HERE)),
+    os.path.realpath(os.path.join(HOME, "agy-at-home", "server")),
 ]
 _uploads: dict[str, dict] = {}
 _uploads_lock = threading.Lock()
+_upload_slots = threading.BoundedSemaphore(MAX_ACTIVE_UPLOADS)
+
+
+def _cleanup_stale_upload_temps(base_dir: str, max_age: float = UPLOAD_TTL, max_depth: int = 2) -> int:
+    """Remove orphaned .upload-<hex16>.tmp regular files older than max_age (startup only)."""
+    now = time.time()
+    removed = 0
+
+    def _scan(directory: str, depth: int) -> None:
+        nonlocal removed
+        try:
+            dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            with os.scandir(dfd) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if UPLOAD_TMP_RE.match(name):
+                        try:
+                            st = os.lstat(name, dir_fd=dfd)
+                            if stat.S_ISREG(st.st_mode) and now - st.st_mtime > max_age:
+                                os.unlink(name, dir_fd=dfd)
+                                removed += 1
+                        except OSError:
+                            pass
+                    elif (
+                        depth < max_depth
+                        and not name.startswith(".")
+                        and name not in SKIP_DIRS
+                    ):
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                _scan(os.path.join(directory, name), depth + 1)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
+
+    _scan(base_dir, 0)
+    return removed
+
+
+def _check_disk_headroom(dest: str, needed_bytes: int) -> None:
+    probe = os.path.dirname(dest) or UPLOAD_ROOT
+    while not os.path.exists(probe) and probe != os.path.dirname(probe):
+        probe = os.path.dirname(probe)
+    free = shutil.disk_usage(probe).free
+    required = max(0, needed_bytes) + UPLOAD_DISK_HEADROOM
+    if free < required:
+        raise OSError(errno.ENOSPC, f"insufficient disk space ({free} bytes free, need {required})")
+
+
+def _upload_err_text(exc: Exception) -> str:
+    if FULL:
+        return str(exc)
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "insufficient disk space"
+    return "upload failed"
 
 
 def _prune_uploads(now: float) -> None:
@@ -440,7 +514,7 @@ def _validate_upload_path(path: str) -> str:
         raise ValueError(f"'{path}' must not contain path traversal ('..')")
     full = resolve(raw, write=True)
     if not _under(full, [UPLOAD_ROOT]) or full == UPLOAD_ROOT:
-        raise ValueError(f"'{path}' must resolve to a file inside {UPLOAD_ROOT}")
+        raise ValueError(f"'{path}' must resolve to a file inside {UPLOAD_ROOT if FULL else SANDBOX_PATH}")
     if _under(full, UPLOAD_DENIED):
         raise ValueError(f"'{path}' is in a protected directory and cannot be overwritten via upload")
     if os.path.isdir(full):
@@ -463,7 +537,8 @@ def _open_upload_temp(dest: str) -> tuple[int, str, str, str, int]:
         actual_dest = os.path.join(actual_parent, base)
         if actual_parent != parent_real or not _upload_dest_allowed(actual_dest):
             raise PermissionError("destination path changed during upload")
-        mode = 0o644
+        mode = 0o600
+        existed = False
         try:
             st = os.lstat(base, dir_fd=dfd)
             if stat.S_ISDIR(st.st_mode):
@@ -471,6 +546,7 @@ def _open_upload_temp(dest: str) -> tuple[int, str, str, str, int]:
             if stat.S_ISLNK(st.st_mode):
                 raise PermissionError("destination path is a symlink")
             mode = stat.S_IMODE(st.st_mode)
+            existed = True
         except FileNotFoundError:
             pass
         for _ in range(16):
@@ -478,7 +554,8 @@ def _open_upload_temp(dest: str) -> tuple[int, str, str, str, int]:
             try:
                 fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                              mode, dir_fd=dfd)
-                os.fchmod(fd, mode)
+                if existed:
+                    os.fchmod(fd, mode)
                 return dfd, actual_parent, base, tmp_name, fd
             except FileExistsError:
                 continue
@@ -527,69 +604,92 @@ async def upload_file(request: Request) -> Response:
         _prune_uploads(now)
         entry = _uploads.pop(token, None)
     if not entry or entry["expires_at"] <= now:
-        activity(tool="upload_http", phase="end", ok=False, error="invalid_or_expired_token")
         return JSONResponse({"ok": False, "error": "invalid or expired upload token"}, status_code=404)
 
     dest = entry["path"]
+    dest_shown = shown(dest)
     max_bytes = entry["max_bytes"]
 
+    ct = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if ct == "multipart/form-data":
+        activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error="unsupported_media_type")
+        return JSONResponse(
+            {"ok": False, "error": "multipart/form-data is not supported; upload raw bytes instead"},
+            status_code=415,
+        )
+
+    expected_bytes = 0
     cl = request.headers.get("content-length")
     if cl is not None:
         if not (cl.isascii() and cl.isdigit()):
-            activity(tool="upload_http", phase="end", ok=False, path=dest, error="invalid_content_length")
+            activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error="invalid_content_length")
             return JSONResponse({"ok": False, "error": "invalid content-length header"}, status_code=400)
-        if int(cl) > max_bytes:
-            activity(tool="upload_http", phase="end", ok=False, path=dest, error="too_large")
+        expected_bytes = int(cl)
+        if expected_bytes > max_bytes:
+            activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error="too_large")
             return JSONResponse(
                 {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
                 status_code=413,
             )
 
-    try:
-        dfd, actual_parent, base, tmp_name, fd = await asyncio.to_thread(_open_upload_temp, dest)
-    except IsADirectoryError as exc:
-        activity(tool="upload_http", phase="end", ok=False, path=dest, error=str(exc))
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    except PermissionError as exc:
-        activity(tool="upload_http", phase="end", ok=False, path=dest, error=str(exc))
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
-    except OSError as exc:
-        activity(tool="upload_http", phase="end", ok=False, path=dest, error=str(exc))
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    if not _upload_slots.acquire(blocking=False):
+        activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error="too_many_uploads")
+        return JSONResponse({"ok": False, "error": "too many concurrent uploads"}, status_code=503)
 
-    dest_real = os.path.join(actual_parent, base)
-    total = 0
-    done = False
-    open_fd: int | None = fd
     try:
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                activity(tool="upload_http", phase="end", ok=False, path=dest_real, error="too_large")
-                return JSONResponse(
-                    {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
-                    status_code=413,
-                )
-            await asyncio.to_thread(_write_all, fd, chunk)
-        open_fd = None
-        await asyncio.to_thread(_finish_upload_temp, dfd, base, tmp_name, fd)
-        done = True
-    except ClientDisconnect:
-        activity(tool="upload_http", phase="end", ok=False, path=dest_real, error="client_disconnect")
-        return JSONResponse({"ok": False, "error": "client disconnected"}, status_code=400)
-    except OSError as exc:
-        activity(tool="upload_http", phase="end", ok=False, path=dest_real, error=str(exc))
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        try:
+            await asyncio.to_thread(_check_disk_headroom, dest, expected_bytes)
+            dfd, actual_parent, base, tmp_name, fd = await asyncio.to_thread(_open_upload_temp, dest)
+        except IsADirectoryError as exc:
+            activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error=str(exc))
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except PermissionError as exc:
+            activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error=str(exc))
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        except OSError as exc:
+            msg = _upload_err_text(exc)
+            activity(tool="upload_http", phase="end", ok=False, path=dest_shown, error=msg)
+            status = 507 if exc.errno == errno.ENOSPC else 500
+            return JSONResponse({"ok": False, "error": msg}, status_code=status)
+
+        dest_real = os.path.join(actual_parent, base)
+        dest_out = shown(dest_real)
+        total = 0
+        done = False
+        open_fd: int | None = fd
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    activity(tool="upload_http", phase="end", ok=False, path=dest_out, error="too_large")
+                    return JSONResponse(
+                        {"ok": False, "error": f"file exceeds max size of {max_bytes} bytes"},
+                        status_code=413,
+                    )
+                await asyncio.to_thread(_write_all, fd, chunk)
+            open_fd = None
+            await asyncio.to_thread(_finish_upload_temp, dfd, base, tmp_name, fd)
+            done = True
+        except ClientDisconnect:
+            activity(tool="upload_http", phase="end", ok=False, path=dest_out, error="client_disconnect")
+            return JSONResponse({"ok": False, "error": "client disconnected"}, status_code=400)
+        except OSError as exc:
+            msg = _upload_err_text(exc)
+            activity(tool="upload_http", phase="end", ok=False, path=dest_out, error=msg)
+            status = 507 if exc.errno == errno.ENOSPC else 500
+            return JSONResponse({"ok": False, "error": msg}, status_code=status)
+        finally:
+            if done:
+                os.close(dfd)
+            else:
+                await asyncio.to_thread(_abort_upload_temp, dfd, tmp_name, open_fd)
+
+        activity(tool="upload_http", phase="end", ok=True, path=dest_out, bytes=total)
+        return JSONResponse({"ok": True, "path": dest_out, "bytes": total}, status_code=200)
     finally:
-        if done:
-            os.close(dfd)
-        else:
-            await asyncio.to_thread(_abort_upload_temp, dfd, tmp_name, open_fd)
-
-    activity(tool="upload_http", phase="end", ok=True, path=dest_real, bytes=total)
-    return JSONResponse({"ok": True, "path": dest_real, "bytes": total}, status_code=200)
+        _upload_slots.release()
 
 
 # ---------------------------------------------------------------- path confinement
@@ -956,6 +1056,10 @@ if FULL:
 
 if __name__ == "__main__":
     import uvicorn
+
+    removed = _cleanup_stale_upload_temps(UPLOAD_ROOT)
+    if removed:
+        print(f"[upload] cleaned up {removed} stale temp file(s)", flush=True)
 
     host = PUBLIC_URL.split("://", 1)[1].split("/", 1)[0]
     # Gemini caches MCP session IDs. When one has expired it gets a 404, reconnects without its
