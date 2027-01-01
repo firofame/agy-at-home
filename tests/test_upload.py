@@ -135,13 +135,46 @@ class UploadHardeningTest(unittest.TestCase):
         self.assertNotIn(self.workspace, resp.body.decode())
 
     def test_corrupt_and_empty_oauth_json_do_not_crash(self):
-        for content in ("", "{not valid json", "[]"):
+        for content in (b"", b"{not valid json", b"[]", b"\xff\xfe"):
             path = Path(self.state_dir) / "oauth.json"
-            path.write_text(content)
+            path.write_bytes(content)
             prov = self.mod.Provider(path)
             self.assertEqual(prov.clients, {})
             self.assertEqual(prov.access, {})
             self.assertEqual(prov.refresh, {})
+            if content:
+                backups = list(Path(self.state_dir).glob("oauth.json.corrupt-*"))
+                self.assertTrue(backups, f"expected corrupt backup for {content!r}")
+                self.assertEqual(backups[-1].read_bytes(), content)
+                for b in backups:
+                    b.unlink()
+
+    def test_oauth_json_oserror_is_not_swallowed(self):
+        path = Path(self.state_dir) / "oauth.json"
+        path.write_text("{}")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                self.mod.Provider(path)
+
+    def test_fchmod_failure_closes_fd_and_unlinks_temp(self):
+        dest = os.path.join(self.workspace, "existing.txt")
+        Path(dest).write_bytes(b"old")
+        os.chmod(dest, 0o644)
+        closed_fds = []
+        orig_close = os.close
+
+        def tracking_close(fd):
+            closed_fds.append(fd)
+            return orig_close(fd)
+
+        with mock.patch.object(self.mod.os, "fchmod", side_effect=OSError(1, "EPERM")), \
+             mock.patch.object(self.mod.os, "close", side_effect=tracking_close):
+            with self.assertRaises(OSError):
+                self.mod._open_upload_temp(dest)
+
+        self.assertGreaterEqual(len(closed_fds), 2)
+        leftovers = [n for n in os.listdir(self.workspace) if n.startswith(".upload-")]
+        self.assertEqual(leftovers, [])
 
     def test_login_error_responses_include_page_headers(self):
         resp_get = asyncio.run(self.mod.login(_FakeRequest(method="GET", query_params={"req": "missing"})))

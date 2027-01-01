@@ -205,8 +205,16 @@ class Provider:
                 self.clients = {k: OAuthClientInformationFull.model_validate(v) for k, v in data.get("clients", {}).items()}
                 self.access = {k: AccessToken.model_validate(v) for k, v in data.get("access", {}).items()}
                 self.refresh = {k: RefreshToken.model_validate(v) for k, v in data.get("refresh", {}).items()}
-            except Exception as exc:
-                print(f"[oauth] ignoring unreadable {path}: {exc}", flush=True)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+                backup = ""
+                try:
+                    if path.stat().st_size > 0:
+                        dest = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+                        path.replace(dest)
+                        backup = f" (backed up to {dest})"
+                except OSError:
+                    pass
+                print(f"[oauth] ignoring unreadable {path}{backup}: {exc}", flush=True)
                 self.clients, self.access, self.refresh = {}, {}, {}
 
     def _save(self) -> None:
@@ -555,7 +563,15 @@ def _open_upload_temp(dest: str) -> tuple[int, str, str, str, int]:
                 fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                              mode, dir_fd=dfd)
                 if existed:
-                    os.fchmod(fd, mode)
+                    try:
+                        os.fchmod(fd, mode)
+                    except OSError:
+                        os.close(fd)
+                        try:
+                            os.unlink(tmp_name, dir_fd=dfd)
+                        except OSError:
+                            pass
+                        raise
                 return dfd, actual_parent, base, tmp_name, fd
             except FileExistsError:
                 continue
