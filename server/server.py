@@ -303,9 +303,8 @@ class Provider:
 
 provider = Provider(STATE_DIR / "oauth.json")
 
-mcp = MCPServer(
-    name="agy-at-home",
-    instructions=(
+def _load_instructions() -> str:
+    base = (
         f"You have full access to this Linux machine as user {os.environ.get('USER', 'the owner')}. "
         f"Relative paths resolve against the home folder {HOME}. run_command runs bash with "
         "network access; use its cwd argument. sudo, docker and systemctl are unavailable, and the "
@@ -318,7 +317,19 @@ mcp = MCPServer(
         f"in a sandbox whose working directory is {SANDBOX_PATH}"
         + ("." if ALLOW_NETWORK else " and has no network access.")
         + " Prefer edit_file for small changes and read a file before editing it."
-    ),
+    )
+    if not FULL:
+        return base
+    try:
+        agents_md = Path("~/agent-memory/AGENTS.md").expanduser().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return base
+    return f"{base}\n\n# AGENTS.md\n\n{agents_md}" if agents_md else base
+
+
+mcp = MCPServer(
+    name="agy-at-home",
+    instructions=_load_instructions(),
     auth_server_provider=provider,
     auth=AuthSettings(
         issuer_url=PUBLIC_URL,
